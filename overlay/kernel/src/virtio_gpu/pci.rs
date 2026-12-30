@@ -26,7 +26,8 @@ const QUEUE_SIZE: u16 = 2;
 const AVAIL: usize = 16 * QUEUE_SIZE as usize;
 const USED: usize = 48;
 const REQUEST: usize = 64 + 16;
-const RESPONSE: usize = 512;
+const RESPONSE: usize = PAGE_SIZE;
+const DMA_SIZE: usize = 2 * PAGE_SIZE;
 
 pub(super) struct Pci {
     common: Registers,
@@ -117,7 +118,7 @@ impl Pci {
         }
         let notify_offset = u64::from(self.common.read16(30)) * u64::from(self.notify_multiplier);
         let notify = self.notify.map(notify_offset, 2, 2)?;
-        let dma = DmaBuffer::new(PAGE_SIZE, PAGE_SIZE).map_err(|_| Error::Dma)?;
+        let dma = DmaBuffer::new(DMA_SIZE, PAGE_SIZE).map_err(|_| Error::Dma)?;
         let addr = dma.physical_address();
         // The split queue is polled; disable used-buffer interrupts until a handler is installed.
         unsafe { write_volatile(dma.as_ptr().add(AVAIL).cast::<u16>(), 1) };
@@ -159,6 +160,10 @@ impl Pci {
         Err(Error::Display)
     }
 
+    pub fn capset_count(&self) -> u32 {
+        self.device.read32(12)
+    }
+
     pub fn take_display_event(&self) -> bool {
         if self.device.read32(0) & 1 != 0 {
             self.device.write32(4, 1);
@@ -185,11 +190,12 @@ impl Queue {
         payload: &[u8],
         capacity: usize,
         fence_id: u64,
+        context: u32,
     ) -> Result<&[u8], Error> {
         pci.check_status()?;
         if self.pending
             || payload.len() > RESPONSE - REQUEST - HEADER
-            || capacity > PAGE_SIZE - RESPONSE
+            || capacity > DMA_SIZE - RESPONSE
         {
             return Err(Error::Queue);
         }
@@ -202,6 +208,7 @@ impl Queue {
             let request = base.add(REQUEST);
             write_bytes(request, 0, HEADER);
             write_volatile(request.cast::<u32>(), opcode);
+            write_volatile(request.add(16).cast::<u32>(), context);
             if fence_id != 0 {
                 write_volatile(request.add(4).cast::<u32>(), 1);
                 write_volatile(request.add(8).cast::<u64>(), fence_id);

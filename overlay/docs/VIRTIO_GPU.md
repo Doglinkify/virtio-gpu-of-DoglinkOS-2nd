@@ -1,0 +1,58 @@
+# Virtio-GPU：2D 显示与 VirGL 验证
+
+驱动支持 x86_64 的现代 Virtio PCI GPU (`1af4:1050`)，可以直接接管 `virtio-gpu-pci`，不要求固件提供线性 framebuffer。原生模式下，应用和终端写入同一块内核管理的 DMA framebuffer；空闲循环每四个调度 tick 最多提交一次 transfer/flush，不在 syscall 或定时器中复制整屏、获取 GPU 锁或等待设备。应用直接写入的像素在下次刷新时可见，不保证无撕裂。
+
+控制队列和 cursor 队列使用不同的 split vring。控制命令逐条校验用过的描述符与响应 fence；收到显示变更事件时，驱动重新查询输出和可选 EDID，将固定大小的 framebuffer 镜像到启用的 scanout，不移动已经交给应用的地址。PS/2 与 USB HID 相对移动可更新硬件光标。如果没有 Virtio GPU，则沿用 Limine framebuffer；没有可用的 framebuffer 时，可用串口控制台，`sys_info(6–9)` 返回 0。设备复位后的初始化失败不能保证恢复该设备的固件画面。
+
+## 已新增的接口
+
+| 层级 | 新增接口 | 说明 |
+| --- | --- | --- |
+| builder | `--virtio-gpu` | 使用 `-vga none -device virtio-gpu-pci`。 |
+| builder | `--virtio-gpu-gl` | 使用 `virtio-gpu-gl-pci` 与 SDL/OpenGL；与 `--headless`、`--vnc` 不兼容。 |
+| builder | `--virtio-vga` | 使用支持固件 VGA 的 Virtio GPU。与以上两种设备选项互斥。 |
+| builder | `--ovmf-code PATH` | 使用指定的只读本地 OVMF CODE 镜像，无需联网下载。 |
+| builder | `--ovmf-vars PATH` | 每次启动复制一份匹配的 OVMF VARS 模板，不修改模板。 |
+| DoglinkOS Shell | `fbtest` | 用旧的 `sys_info(6–9)` 直接绘制红绿蓝测试条；按 Enter 返回。 |
+| Guest 设备与 Rust 客户端 | `/dev/virgl`、`dlos_app_rt::virgl::{Device, abi}` | 使用现有文件 syscall 向 VirGL 提交、上传和回读；完整协议见 [VIRGL.md](VIRGL.md)。 |
+| DoglinkOS Shell | `virgl-demo` | 用户态绘制并验证 VirGL 三角形。 |
+| 开发工具 | `python3 -I scripts/validate-virtio-gpu.py --mode MODE` | 支持 `gpu`、`gpu-no-edid`、`gpu-gl`、`virtio-vga`、`std`、`no-display`；`--virgl-runs N` 指定 GL 模式下用户态测试的次数（1–10，默认 5）；可用 `--image`、`--ovmf`、`--ovmf-vars`、`--qemu` 指定环境。 |
+| 项目 skill | `doglinkos-build` | 固定已验证的 Rust nightly，记录镜像构建与 QEMU 使用方式。 |
+
+**未新增或更改 syscall 和 libc API。** 应用级 3D 通过独立的 `/dev/virgl` 文件协议，不改变旧 framebuffer ABI。 `sys_info(6/7/8/9)` 仍返回宽度、高度、可写地址和每行字节数，像素值仍为 `0x00RRGGBB`。有 GPU 时，返回的是该次启动选中的后备内存与模式，不保证与此前固件提供的地址或分辨率相同。
+
+内部 Rust 接口见 `kernel/src/virtio_gpu.rs`：`init()` 枚举并初始化设备，返回显示尺寸、输出数、有效 EDID 数和可选 VirGL 自测结果；`poll()` 处理刷新；`framebuffer()` 提供固定的 CPU 绘制面；`pointer_motion(x, y)` 收集有符号相对移动。`FrameBuffer` 从 `console` 暴露给驱动使用。它们都不是用户 ABI。
+
+### Guest → Virtio GPU 协议
+
+- 基础 2D：`GET_DISPLAY_INFO` (`0x0100`)、`RESOURCE_CREATE_2D` (`0x0101`)、`SET_SCANOUT` (`0x0103`)、`RESOURCE_FLUSH` (`0x0104`)、`TRANSFER_TO_HOST_2D` (`0x0105`)、`RESOURCE_ATTACH_BACKING` (`0x0106`)。
+- 显示与光标：可选 `GET_EDID` (`0x010a`)，以及 `UPDATE_CURSOR` (`0x0300`) 和 `MOVE_CURSOR` (`0x0301`)；设备配置中的 `EVENT_DISPLAY` 触发输出重绑。
+- VirGL 内核自测与用户态命令：`GET_CAPSET_INFO` (`0x0108`)、`GET_CAPSET` (`0x0109`)、`CTX_CREATE/DESTROY/ATTACH_RESOURCE/DETACH_RESOURCE` (`0x0200`–`0x0203`)、`RESOURCE_CREATE_3D` (`0x0204`)、`TRANSFER_TO_HOST_3D` (`0x0205`)、`TRANSFER_FROM_HOST_3D` (`0x0206`)、`SUBMIT_3D` (`0x0207`)，以及清理用的 `RESOURCE_DETACH_BACKING` (`0x0107`) 和 `RESOURCE_UNREF` (`0x0102`)。
+
+VirGL 自测提交一次 16×16 红色清屏，回读成功后才开放 `/dev/virgl`。应用另外创建自己的上下文及资源。`virgl-demo` 会通过该设备上传顶点和着色器，绘制并校验三角形，再通过原 framebuffer 展示像素。见 [VirGL 协议清单](VIRGL.md)；这不是 Mesa/OpenGL 或 Linux DRM 接口。独立多屏、运行时改变 framebuffer 尺寸、Venus/Vulkan、gfxstream、blob/hostmem、UUID、PCI 热插拔、IOMMU 和 GPU 中断仍未实现。
+
+## 构建和 QEMU 验证
+
+在内核仓库根目录执行：
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo +nightly-2026-07-23 run --locked -p builder -- --serial-console
+python3 -I scripts/validate-virtio-gpu.py --mode gpu
+xvfb-run -a --server-args='-screen 0 1600x1000x24' \
+  python3 -I scripts/validate-virtio-gpu.py --mode gpu-gl
+```
+
+测试脚本使用可丢弃的 OVMF VARS 副本和磁盘快照，避免一个设备拓扑的 UEFI 启动项污染另一个。它启动实际内核，等待 Shell，执行 `sysinfo`，并在 2D 模式执行 `fbtest`，用 QMP 截取画面和逐字节检查颜色；Virtio 模式另外检查光标 update/move 轨迹。GL 模式核对内核自测和用户态三角形的 fenced 回读及清理轨迹（SDL 的 GL scanout 不提供 QMP 截图所需的 CPU surface）。每次运行会打印串口、QEMU 轨迹和截图的临时目录。Xvfb 可用于无显示器的 GL 测试，但仍需要 QEMU 的 SDL/OpenGL 模块和 virglrenderer；软件渲染通过不代表硬件加速性能已验证。
+
+手动使用本地固件启动：
+
+```sh
+cargo +nightly-2026-07-23 run --locked -p builder -- --boot --serial-console \
+  --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd \
+  --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --virtio-gpu --serial stdio
+```
+
+可把 `--virtio-gpu` 换成 `--virtio-gpu-gl` 或 `--virtio-vga`。省略设备选项时保留 QEMU 默认显示设备。
+
+参考：[OASIS Virtio 规范](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)、[QEMU Virtio-GPU](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html)。

@@ -63,8 +63,10 @@ def run(args, work):
     qmp_path = work / "qmp.sock"
     vars_image = work / "OVMF_VARS.fd"
     shutil.copyfile(args.ovmf_vars, vars_image)
-    native = args.mode in ("gpu", "gpu-no-edid")
+    native = args.mode in ("gpu", "gpu-no-edid", "gpu-gl")
+    display = "sdl,gl=on" if args.mode == "gpu-gl" else "none"
     video = {
+        "gpu-gl": ["-vga", "none", "-device", "virtio-gpu-gl-pci"],
         "gpu": ["-vga", "none", "-device", "virtio-gpu-pci"],
         "gpu-no-edid": ["-vga", "none", "-device", "virtio-gpu-pci,edid=off"],
         "virtio-vga": ["-vga", "virtio"],
@@ -79,7 +81,7 @@ def run(args, work):
             "-device", "ahci,id=dlos",
             "-drive", f"if=none,format=raw,id=boot,file={args.image}",
             "-device", "ide-hd,drive=boot,bus=dlos.0", "-snapshot", "-nic", "none",
-            *video, "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
+            *video, "-display", display, "-monitor", "none", "-serial", "stdio", "-no-reboot",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
             "-trace", f"enable=virtio_gpu_*,file={trace}",
         ]
@@ -87,7 +89,10 @@ def run(args, work):
             try:
                 def serial_has(message):
                     data = serial.read_bytes()
-                    if b"panic:" in data or b"virtio-gpu: scanout stopped" in data:
+                    if any(marker in data for marker in (
+                        b"panic:", b"general protection fault, caused by instruction",
+                        b"virtio-gpu: scanout stopped",
+                    )):
                         time.sleep(0.5)
                         raise RuntimeError(serial.read_bytes()[-4096:].decode(errors="replace"))
                     return message in data
@@ -111,6 +116,8 @@ def run(args, work):
                     assert (width, height, pitch) == (1280, 800, 5120)
                     edid = b"0 EDID" if args.mode == "gpu-no-edid" else b"1 EDID"
                     assert b"virtio-gpu: 2D scanout initialized" in data and edid in data
+                    if args.mode == "gpu-gl":
+                        assert b"VirGL render/readback passed" in data
                 else:
                     assert width and height and b"virtio-gpu:" not in data
 
@@ -118,6 +125,34 @@ def run(args, work):
                     sock.settimeout(5)
                     sock.connect(str(qmp_path))
                     qmp = Qmp(sock)
+                    if args.mode == "gpu-gl":
+                        # Verify the shell client independently of the kernel boot self-test.
+                        for attempt in range(args.virgl_runs):
+                            before = serial.stat().st_size
+                            send(b"virgl-demo\n")
+
+                            def done():
+                                serial_has(PROMPT)
+                                new = serial.read_bytes()[before:]
+                                if b"virgl-demo: FAILED" in new or b"virgl-demo: /dev/virgl unavailable" in new:
+                                    raise RuntimeError(new.decode(errors="replace"))
+                                return b"virgl-demo: triangle readback passed" in new and PROMPT in new
+
+                            wait_for(done, proc, f"userspace VirGL run {attempt + 1}")
+                        trace_data = trace.read_bytes()
+                        assert b"virtio_gpu_cmd_res_xfer_fromh_3d res 0x3" in trace_data
+                        assert b"virtio_gpu_cmd_ctx_submit ctx 0x100" in trace_data
+                        assert b"virtio_gpu_cmd_res_xfer_fromh_3d res 0x100" in trace_data
+                        assert b"virtio_gpu_cmd_ctx_destroy ctx 0x100" in trace_data
+                        assert b"virtio_gpu_cmd_ctx_destroy ctx 0x101" in trace_data
+                        qmp.command("quit")
+                        proc.wait(timeout=5)
+                        return
+
+                    if args.mode == "gpu":
+                        send(b"virgl-demo\n")
+                        wait_for(lambda: serial_has(b"virgl-demo: /dev/virgl unavailable"), proc, "2D-only device gate")
+
                     shell = work / "shell.ppm"
                     def visible_shell():
                         qmp.command("screendump", filename=str(shell))
@@ -182,7 +217,9 @@ def main():
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF/OVMF_CODE_4M.fd"))
     parser.add_argument("--ovmf-vars", type=Path, default=Path("/usr/share/OVMF/OVMF_VARS_4M.fd"),
                         help="matching OVMF VARS template (copied for each run)")
-    parser.add_argument("--mode", choices=("gpu", "gpu-no-edid", "virtio-vga", "std", "no-display"), default="gpu")
+    parser.add_argument("--mode", choices=("gpu", "gpu-no-edid", "gpu-gl", "virtio-vga", "std", "no-display"), default="gpu")
+    parser.add_argument("--virgl-runs", type=int, default=5, choices=range(1, 11),
+                        help="repeat the userspace demo to check resource reuse")
     args = parser.parse_args()
     work = Path(tempfile.mkdtemp(prefix="dlos-gpu-"))
     print(f"{args.mode}: logs and screenshots: {work}", flush=True)

@@ -1,4 +1,7 @@
+pub mod abi;
 mod pci;
+mod virgl;
+pub(crate) mod virgl_user;
 
 use core::sync::atomic::{AtomicIsize, Ordering};
 use spin::{Mutex, Once};
@@ -52,6 +55,7 @@ pub enum Error {
     Timeout,
     Dma,
     Display,
+    Virgl,
     Response { command: u32, code: u32 },
 }
 
@@ -60,6 +64,7 @@ pub struct InitInfo {
     pub height: u32,
     pub scanouts: u32,
     pub edid: u32,
+    pub virgl: Option<(u32, u32)>,
 }
 
 struct Gpu {
@@ -68,6 +73,9 @@ struct Gpu {
     cursor: Option<Queue>,
     desktop: Option<DmaBuffer>,
     cursor_image: Option<DmaBuffer>,
+    virgl_backing: Option<DmaBuffer>,
+    virgl: Option<(u32, u32)>,
+    virgl_clients: virgl_user::Worker,
     width: u32,
     height: u32,
     features: u32,
@@ -93,6 +101,9 @@ impl Gpu {
             cursor: None,
             desktop: None,
             cursor_image: None,
+            virgl_backing: None,
+            virgl: None,
+            virgl_clients: virgl_user::Worker::default(),
             width: 0,
             height: 0,
             features: 0,
@@ -105,10 +116,13 @@ impl Gpu {
             last_present: 0,
             failed: false,
         };
-        gpu.features = gpu.pci.negotiate(FEATURE_EDID)?;
+        gpu.features = gpu.pci.negotiate(FEATURE_EDID | virgl::FEATURE)?;
         gpu.control = Some(gpu.pci.queue(0)?);
         gpu.cursor = Some(gpu.pci.queue(1)?);
         gpu.pci.start()?;
+        if gpu.features & virgl::FEATURE != 0 {
+            gpu.virgl = Some(gpu.virgl_selftest()?);
+        }
         gpu.pci.take_display_event();
         let (enabled, requested) = gpu.displays()?;
         (gpu.width, gpu.height) = requested.unwrap_or(DEFAULT_MODE);
@@ -137,13 +151,24 @@ impl Gpu {
         capacity: usize,
         expected: u32,
     ) -> Result<&[u8], Error> {
+        self.control_in_context(0, opcode, payload, capacity, expected)
+    }
+
+    fn control_in_context(
+        &mut self,
+        context: u32,
+        opcode: u32,
+        payload: &[u8],
+        capacity: usize,
+        expected: u32,
+    ) -> Result<&[u8], Error> {
         let fence = self.next_fence;
         self.next_fence = fence.wrapping_add(1).max(1);
         let response = self
             .control
             .as_mut()
             .ok_or(Error::Queue)?
-            .transact(&self.pci, opcode, payload, capacity, fence)?;
+            .transact(&self.pci, opcode, payload, capacity, fence, context)?;
         let code = get_u32(response, 0);
         if get_u32(response, 4) & 1 == 0
             || u64::from_le_bytes(response[8..16].try_into().unwrap()) != fence
@@ -284,7 +309,7 @@ impl Gpu {
         self.cursor
             .as_mut()
             .ok_or(Error::Queue)?
-            .transact(&self.pci, opcode, &request, 0, 0)?;
+            .transact(&self.pci, opcode, &request, 0, 0, 0)?;
         Ok(())
     }
 
@@ -340,6 +365,12 @@ impl Gpu {
     }
 
     fn poll(&mut self, ticks: usize) -> Result<(), Error> {
+        if self.virgl.is_some() {
+            let mut clients = core::mem::take(&mut self.virgl_clients);
+            let result = clients.poll(self);
+            self.virgl_clients = clients;
+            result?;
+        }
         if ticks.wrapping_sub(self.last_present) < PRESENT_TICKS {
             return Ok(());
         }
@@ -361,6 +392,8 @@ impl Drop for Gpu {
             core::mem::forget(self.cursor.take());
             core::mem::forget(self.desktop.take());
             core::mem::forget(self.cursor_image.take());
+            core::mem::forget(self.virgl_backing.take());
+            core::mem::forget(core::mem::take(&mut self.virgl_clients));
         }
     }
 }
@@ -384,6 +417,7 @@ pub fn init() -> Result<Option<InitInfo>, Error> {
         height: gpu.height,
         scanouts: gpu.active.count_ones(),
         edid: gpu.edid.count_ones(),
+        virgl: gpu.virgl,
     };
     let desktop = gpu.desktop.as_ref().ok_or(Error::Dma)?;
     FRAMEBUFFER.call_once(|| FrameBuffer {
@@ -393,6 +427,9 @@ pub fn init() -> Result<Option<InitInfo>, Error> {
         height: gpu.height as usize,
     });
     *GPU.lock() = Some(gpu);
+    if info.virgl.is_some() {
+        virgl_user::enable();
+    }
     Ok(Some(info))
 }
 
@@ -414,6 +451,7 @@ pub fn poll() {
             && let Err(error) = gpu.poll(ticks)
         {
             gpu.failed = true;
+            virgl_user::disable();
             gpu.pci.reset();
             Some(error)
         } else {
