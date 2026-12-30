@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# != 1 )); then
+    printf 'Usage: bash %s /path/to/clean/DoglinkOS-2nd\n' "$0" >&2
+    exit 2
+fi
+
+port=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+target=$(cd -- "$1" && pwd -P)
+if [[ $(git -C "$target" rev-parse --show-toplevel) != "$target" || ! -f "$target/kernel/Cargo.toml" || ! -f "$target/builder/Cargo.toml" ]]; then
+    printf 'Not the root of a DoglinkOS-2nd kernel checkout: %s\n' "$target" >&2
+    exit 1
+fi
+if [[ -n $(git -C "$target" status --porcelain) ]]; then
+    printf 'Use a clean DoglinkOS-2nd checkout so existing changes are not overwritten.\n' >&2
+    exit 1
+fi
+
+files=(
+    kernel/src/virtio_gpu.rs
+    kernel/src/virtio_gpu/pci.rs
+    scripts/validate-virtio-gpu.py
+    .claude/skills/doglinkos-build/SKILL.md
+)
+for path in "${files[@]}"; do
+    if [[ ! -f "$port/overlay/$path" || -e "$target/$path" || -L "$target/$path" ]]; then
+        printf 'Missing source or existing destination: %s\n' "$path" >&2
+        exit 1
+    fi
+done
+
+patch=$port/patches/doglinkos-2nd-integration.patch
+git -C "$target" apply --check "$patch"
+git -C "$target" apply "$patch"
+for path in "${files[@]}"; do
+    mkdir -p -- "$target/$(dirname -- "$path")"
+    cp --no-clobber -- "$port/overlay/$path" "$target/$path"
+done
+printf 'Applied the Virtio-GPU 2D port to %s\n' "$target"

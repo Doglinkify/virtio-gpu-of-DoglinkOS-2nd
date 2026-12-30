@@ -1,0 +1,313 @@
+diff --git a/apps/init/src/main.rs b/apps/init/src/main.rs
+index aec42fa..87e1b08 100644
+--- a/apps/init/src/main.rs
++++ b/apps/init/src/main.rs
+@@ -61,6 +61,7 @@ fn print_help() {
+     println!("  exit               Exit the shell");
+     println!("  sysinfo            Show system information");
+     println!("  echo <text>        Print text");
++    println!("  fbtest             Draw a framebuffer test pattern; press Enter to return");
+     println!("  clear              Clear the screen");
+     println!("  disk-read          Read from /dev/disk0");
+     println!("  nvme-read          Read from /dev/nvme0-0");
+@@ -98,6 +99,26 @@ fn print_help() {
+     println!("  upppd              PPPoS user-space network service over /dev/serial");
+ }
+ 
++fn framebuffer_test() {
++    let width = sys_info(6).unwrap_or(0);
++    let height = sys_info(7).unwrap_or(0);
++    let address = sys_info(8).unwrap_or(0);
++    let pitch = sys_info(9).unwrap_or(0);
++    if address == 0 || width < 96 || height < 32 || pitch < width * 4 {
++        println!("fbtest: no usable framebuffer");
++        return;
++    }
++    println!("fbtest: press Enter to return");
++    let colors: [u32; 3] = [0xff0000, 0x00ff00, 0x0000ff];
++    for y in 0..32 {
++        for x in 0..96 {
++            let pixel = (address + y * pitch + x * 4) as *mut u32;
++            unsafe { pixel.write_volatile(colors[x / 32]) };
++        }
++    }
++    while dlos_app_rt::sys_read() != b'\n' {}
++}
++
+ fn shell_main_loop() {
+     let mut buf = [0u8; 128];
+     loop {
+@@ -131,6 +152,8 @@ fn shell_main_loop() {
+             println!("Current kernel ticks: {}", sys_info(3).unwrap());
+         } else if let Some(content) = cmd.strip_prefix("echo ") {
+             println!("{content}");
++        } else if cmd == "fbtest" {
++            framebuffer_test();
+         } else if cmd == "clear" {
+             print!("\x1b[H\x1b[2J\x1b[3J");
+         } else if cmd == "disk-read" {
+diff --git a/builder/src/main.rs b/builder/src/main.rs
+index 395f1eb..720275b 100644
+--- a/builder/src/main.rs
++++ b/builder/src/main.rs
+@@ -82,6 +82,22 @@ struct Args {
+     #[argh(description = "build with a serial+TTY kernel console for headless validation")]
+     serial_console: bool,
+ 
++    #[argh(switch)]
++    #[argh(description = "use a native virtio-gpu-pci display without VGA emulation")]
++    virtio_gpu: bool,
++
++    #[argh(switch)]
++    #[argh(description = "use virtio-vga with VGA firmware compatibility")]
++    virtio_vga: bool,
++
++    #[argh(option)]
++    #[argh(description = "use a local OVMF CODE image instead of downloading firmware")]
++    ovmf_code: Option<PathBuf>,
++
++    #[argh(option)]
++    #[argh(description = "copy a local OVMF VARS template for this QEMU run")]
++    ovmf_vars: Option<PathBuf>,
++
+     #[argh(switch)]
+     #[argh(description = "emulate a Realtek RTL8139 network card instead of a default Intel one")]
+     rtl_nic: bool,
+@@ -89,6 +105,10 @@ struct Args {
+ 
+ fn main() {
+     let args: Args = argh::from_env();
++    if args.virtio_gpu && args.virtio_vga {
++        eprintln!("--virtio-gpu and --virtio-vga are mutually exclusive");
++        std::process::exit(2);
++    }
+     let img_path = build_img(args.serial_console);
+     let usb_storage_path = args.usb_storage_image.clone().unwrap_or_else(|| {
+         Path::new(env!("CARGO_MANIFEST_DIR"))
+@@ -104,13 +124,29 @@ fn main() {
+     if args.boot {
+         let mut cmd = Command::new("qemu-system-x86_64");
+ 
+-        let ovmf_path = Prebuilt::fetch(Source::LATEST, "target/ovmf")
+-            .expect("failed to update prebuilt")
+-            .get_file(Arch::X64, FileType::Code);
+-        let ovmf_config = format!("if=pflash,format=raw,file={}", ovmf_path.display());
++        let ovmf_path = args.ovmf_code.unwrap_or_else(|| {
++            Prebuilt::fetch(Source::LATEST, "target/ovmf")
++                .expect("failed to update prebuilt")
++                .get_file(Arch::X64, FileType::Code)
++        });
++        let ovmf_config = format!(
++            "if=pflash,unit=0,format=raw,readonly=on,file={}",
++            ovmf_path.display()
++        );
++        let vars_image = args.ovmf_vars.map(|template| {
++            let vars = tempfile::NamedTempFile::new().expect("create temporary OVMF VARS image");
++            std::fs::copy(template, vars.path()).expect("copy OVMF VARS template");
++            vars
++        });
+ 
+         cmd.arg("-machine").arg("q35");
+         cmd.arg("-drive").arg(ovmf_config);
++        if let Some(vars) = &vars_image {
++            cmd.arg("-drive").arg(format!(
++                "if=pflash,unit=1,format=raw,file={}",
++                vars.path().display()
++            ));
++        }
+         cmd.arg("-m").arg(args.memory.as_deref().unwrap_or("256m"));
+         cmd.arg("-smp").arg(format!("cores={}", args.cores));
+         cmd.arg("-cpu").arg("qemu64,+x2apic");
+@@ -147,6 +183,11 @@ fn main() {
+         if args.vnc {
+             cmd.arg("-vnc").arg(":1");
+         }
++        if args.virtio_gpu {
++            cmd.args(["-vga", "none", "-device", "virtio-gpu-pci"]);
++        } else if args.virtio_vga {
++            cmd.args(["-vga", "virtio"]);
++        }
+         if args.headless {
+             cmd.arg("-display").arg("none");
+         }
+@@ -195,8 +236,11 @@ fn main() {
+             cmd.arg("-netdev").arg("user,id=net0");
+         }
+ 
+-        let mut child = cmd.spawn().unwrap();
+-        child.wait().unwrap();
++        let status = cmd.status().expect("run QEMU");
++        if !status.success() {
++            drop(vars_image);
++            std::process::exit(status.code().unwrap_or(1));
++        }
+     }
+ }
+ 
+diff --git a/kernel/src/console/framebuffer.rs b/kernel/src/console/framebuffer.rs
+index bf5c4d5..425ecbb 100644
+--- a/kernel/src/console/framebuffer.rs
++++ b/kernel/src/console/framebuffer.rs
+@@ -36,14 +36,24 @@ impl FrameBuffer {
+ 
+ impl DrawTarget for FrameBuffer {
+     fn size(&self) -> (usize, usize) {
+-        (self.width, self.height)
++        if self.addr == 0 {
++            (640, 400)
++        } else {
++            (self.width, self.height)
++        }
+     }
+ 
+     #[inline(always)]
+     fn draw_pixel(&mut self, x: usize, y: usize, color: Rgb) {
+-        unsafe {
+-            *((self.addr as *mut u8).add(y * self.pitch + x * 4) as *mut u32) =
+-                ((color.0 as u32) << 16) + ((color.1 as u32) << 8) + (color.2 as u32);
++        if self.addr != 0 && x < self.width && y < self.height {
++            unsafe {
++                (self.addr as *mut u8)
++                    .add(y * self.pitch + x * 4)
++                    .cast::<u32>()
++                    .write_volatile(
++                        ((color.0 as u32) << 16) | ((color.1 as u32) << 8) | color.2 as u32,
++                    );
++            }
+         }
+     }
+ }
+diff --git a/kernel/src/console/mod.rs b/kernel/src/console/mod.rs
+index 70bcced..51088ae 100644
+--- a/kernel/src/console/mod.rs
++++ b/kernel/src/console/mod.rs
+@@ -5,14 +5,18 @@ use alloc::boxed::Box;
+ use core::fmt::Write;
+ use core::sync::atomic::AtomicBool;
+ use crossbeam_queue::ArrayQueue;
+-use framebuffer::{FRAMEBUFFER_REQUEST, FrameBuffer};
++use framebuffer::FRAMEBUFFER_REQUEST;
++pub use framebuffer::FrameBuffer;
+ use os_terminal::{Terminal, font::BitmapFont};
+ use spin::{Lazy, Mutex};
+ 
+ pub static FRAMEBUFFER: Lazy<FrameBuffer> = Lazy::new(|| {
+-    let framebuffer_response = FRAMEBUFFER_REQUEST.response().unwrap();
+-    let framebuffer = framebuffer_response.framebuffers()[0];
+-    FrameBuffer::from_limine(framebuffer)
++    crate::virtio_gpu::framebuffer()
++        .or_else(|| {
++            let framebuffers = FRAMEBUFFER_REQUEST.response()?.framebuffers();
++            framebuffers.first().map(|fb| FrameBuffer::from_limine(fb))
++        })
++        .unwrap_or_else(FrameBuffer::null)
+ });
+ 
+ pub static TERMINAL: Lazy<Mutex<Terminal<FrameBuffer>>> = Lazy::new(|| {
+diff --git a/kernel/src/inputdev.rs b/kernel/src/inputdev.rs
+index e3fc0a7..586e41e 100644
+--- a/kernel/src/inputdev.rs
++++ b/kernel/src/inputdev.rs
+@@ -65,7 +65,10 @@ pub fn submit_mouse_event(event: MouseEvent) {
+         return;
+     }
+     let input = match event {
+-        MouseEvent::Move { x, y } => MouseInput::Move(x.max(0) as usize, y.max(0) as usize),
++        MouseEvent::Move { x, y } => {
++            crate::virtio_gpu::pointer_motion(x, y);
++            MouseInput::Move(x.max(0) as usize, y.max(0) as usize)
++        }
+         MouseEvent::Scroll(lines) => MouseInput::Scroll(lines),
+         MouseEvent::Button { button, pressed } => {
+             let button = match button {
+@@ -224,8 +227,7 @@ pub fn handle_mouse(packet: u8) {
+         2 => {
+             let flags = FLAGS.load(Ordering::Relaxed);
+             let x = X.load(Ordering::Relaxed);
+-            _ = x;
+-            let y = ps2_scroll_delta(flags as u8, packet) as i16;
++            let y = ps2_scroll_delta(flags as u8, packet);
+             // crate::println!(
+             //     "[DEBUG] mouse report x: {}, y: {}, middle button: {}, right button: {}, left button: {}",
+             //     x, y,
+@@ -234,7 +236,12 @@ pub fn handle_mouse(packet: u8) {
+             //     flags & 1
+             // );
+             if ps2_middle_button(flags as u8) {
+-                submit_mouse_scroll(y as isize);
++                submit_mouse_scroll(y);
++            } else if flags & 0xc0 == 0 && (x != 0 || y != 0) {
++                submit_mouse_event(MouseEvent::Move {
++                    x: x as isize,
++                    y: -y,
++                });
+             }
+             CURRENT_PACKET.store(0, Ordering::Relaxed);
+         }
+diff --git a/kernel/src/lib.rs b/kernel/src/lib.rs
+index 688eeb0..eba6e94 100644
+--- a/kernel/src/lib.rs
++++ b/kernel/src/lib.rs
+@@ -25,4 +25,5 @@ pub mod sound;
+ pub mod stdio;
+ pub mod task;
+ pub mod vfs;
++pub mod virtio_gpu;
+ pub mod xhci;
+diff --git a/kernel/src/main.rs b/kernel/src/main.rs
+index e70b1bc..ecb9d07 100644
+--- a/kernel/src/main.rs
++++ b/kernel/src/main.rs
+@@ -18,6 +18,7 @@ use DoglinkOS_2nd::pcie::enumrate::test as test_pcie;
+ use DoglinkOS_2nd::println;
+ use DoglinkOS_2nd::task::{init as init_task, init_sse, reset_gdt};
+ use DoglinkOS_2nd::vfs::init as init_vfs;
++use DoglinkOS_2nd::virtio_gpu;
+ use DoglinkOS_2nd::xhci::init as init_xhci;
+ use DoglinkOS_2nd::xhci::test as test_xhci;
+ use core::arch::asm;
+@@ -41,7 +42,16 @@ static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
+ extern "C" fn kmain() -> ! {
+     assert!(BASE_REVISION.is_supported());
+     init_mm();
++    let gpu = virtio_gpu::init();
+     init_console();
++    match gpu {
++        Ok(Some(display)) => println!(
++            "[INFO] virtio-gpu: 2D scanout initialized ({}x{}, {} output(s), {} EDID)",
++            display.width, display.height, display.scanouts, display.edid,
++        ),
++        Ok(None) => {}
++        Err(error) => println!("[WARN] virtio-gpu: initialization failed: {error:?}"),
++    }
+     println!(
+         r"  ____                   _   _           _       ___    ____            ____                _
+ |  _ \    ___     __ _  | | (_)  _ __   | | __  / _ \  / ___|          |___ \   _ __     __| |
+@@ -99,6 +109,7 @@ extern "C" fn kmain() -> ! {
+             } else {
+                 loop {
+                     DoglinkOS_2nd::inputdev::poll_once();
++                    virtio_gpu::poll();
+                 }
+             }
+         }
+@@ -134,6 +145,7 @@ fn idle() -> ! {
+     loop {
+         // DoglinkOS_2nd::net::poll();
+         DoglinkOS_2nd::xhci::poll();
++        virtio_gpu::poll();
+         // Polling consumes only a bounded event batch.  Sleeping until the
+         // next hardware interrupt avoids burning a core when no USB device is
+         // present; USB event delivery remains polling-only until MSI support.
+diff --git a/kernel/src/task/sched.rs b/kernel/src/task/sched.rs
+index f8c24ac..3545c29 100644
+--- a/kernel/src/task/sched.rs
++++ b/kernel/src/task/sched.rs
+@@ -66,7 +66,6 @@ pub(crate) extern "C" fn timer(context: *mut super::process::ProcessContext) {
+     x86_64::instructions::interrupts::disable();
+     schedule(unsafe { &mut *context }, false);
+     TOTAL_TICKS.fetch_add(1, Ordering::Relaxed);
+-    x86_64::instructions::interrupts::enable();
+ }
+ 
+ pub fn schedule(context: &mut super::process::ProcessContext, current_process_exited: bool) {
