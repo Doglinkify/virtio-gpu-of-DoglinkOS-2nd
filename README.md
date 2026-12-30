@@ -11,13 +11,16 @@ This repository contains a **guest-side Virtio-GPU driver with 2D display and na
 - Separate control and cursor split queues, optional EDID, display-change handling and a hardware cursor driven by PS/2 or USB HID pointer motion. Enabled outputs mirror the same fixed-size framebuffer.
 - Limine framebuffer fallback when no supported GPU is present, and a serial-only fallback when no framebuffer is available.
 - On `virtio-gpu-gl-pci`, an in-guest `/dev/virgl` interface supports querying the host capset, managing contexts and off-screen resources, uploading data, submitting VirGL commands and reading back results. It is exposed only after a successful kernel render/readback self-test.
+- The [OpenGL fixed-function subset](overlay/docs/OPENGL.md) exposes standard `gl*` entry points for off-screen colored triangles and RGBA readback, backed by VirGL.
+- The [experimental Venus transport](overlay/docs/VENUS.md) creates a real host Vulkan instance, enumerates physical devices, and cleans up a shared reply blob from the guest at boot.
 
-**The existing syscall, libc and framebuffer ABIs are unchanged.** `sys_info(6–9)` still returns width, height, a CPU-writable address, and pitch in bytes, in that order. Pixels are `0x00RRGGBB`; the address and dimensions are selected at boot. The separate VirGL protocol is for trusted guest clients, not a Mesa/OpenGL or Linux DRM interface. It does not implement Venus/Vulkan, blob resources, independent multi-monitor layouts, or PCI hotplug.
+**The existing syscall, libc and framebuffer ABIs are unchanged.** `sys_info(6–9)` still returns width, height, a CPU-writable address, and pitch in bytes, in that order. Pixels are `0x00RRGGBB`; the address and dimensions are selected at boot. The OpenGL subset is not a full OpenGL implementation, Mesa, EGL or GLX. The Venus test does not expose a guest Vulkan ICD or a rendering/presentation API. Linux DRM, general blob management, independent multi-monitor layouts, and PCI hotplug are not implemented.
 
 ## Repository layout
 
 - [Driver](overlay/kernel/src/virtio_gpu.rs) and [PCI transport](overlay/kernel/src/virtio_gpu/pci.rs): new kernel source files.
 - [VirGL device](overlay/kernel/src/virtio_gpu/virgl_user.rs), [Rust client](overlay/app-rt/src/virgl.rs), and [guest demo](overlay/apps/init/src/virgl_demo.rs).
+- [OpenGL entry points](overlay/app-rt/src/opengl.rs), [C header](overlay/app-rt/include/dlos_gl.h), and [Venus smoke test](overlay/kernel/src/virtio_gpu/venus.rs).
 - [Integration patch](patches/doglinkos-2nd-integration.patch): changes to existing DoglinkOS-2nd files, including the console, input handling, scheduler, devfs, and builder.
 - [Apply script](scripts/apply-to-doglinkos.sh), [QEMU validation script](overlay/scripts/validate-virtio-gpu.py), and [build skill](overlay/.claude/skills/doglinkos-build/SKILL.md).
 - [Virtio-GPU interface inventory (Chinese)](overlay/docs/VIRTIO_GPU.md) and [VirGL wire protocol](overlay/docs/VIRGL.md).
@@ -59,7 +62,9 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a --server-args='-screen 0 1600x1000x24' \
   python3 -I scripts/validate-virtio-gpu.py --mode gpu-gl
 ```
 
-The GL test runs `virgl-demo` five times by default (`--virgl-runs N` accepts 1–10). It verifies the rendered green triangle against a blue background by GPU readback and checks QEMU traces for submission, readback and context cleanup. Logs, traces and any screenshots go to the temporary directory printed by each run.
+The GL test runs `virgl-demo` five times by default (`--virgl-runs N` accepts 1–10) and `opengl-demo` twice. Both verify GPU readback pixels and QEMU traces for submission, readback and context cleanup. Logs, traces and any screenshots go to the temporary directory printed by each run.
+
+To verify Venus, provide a matching `virgl_render_server` and a working host Vulkan ICD (hardware or Lavapipe) and use `--mode gpu-venus` in the same command. This additionally requires a successful `vkCreateInstance` and physical device enumeration through the Venus transport. See [host setup and validation](overlay/docs/VENUS.md).
 
 For an interactive 3D boot without a firmware download:
 
@@ -70,7 +75,7 @@ cargo +nightly-2026-07-23 run --locked -p builder -- --boot --serial-console \
   --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd
 ```
 
-Enter `virgl-demo` in the guest shell. The demo displays the verified triangle through the existing framebuffer. The builder device flags `--virtio-gpu-gl`, `--virtio-gpu`, and `--virtio-vga` are mutually exclusive; the GL flag is also incompatible with `--headless` and `--vnc`. See [the VirGL protocol](overlay/docs/VIRGL.md) for `/dev/virgl`, the Rust client API, and all eight device operations.
+Enter `opengl-demo` or `virgl-demo` in the guest shell to display the verified triangle through the existing framebuffer. With a compatible host Vulkan stack, replace `--virtio-gpu-gl` with `--virtio-gpu-venus` for the experimental Venus boot test. The builder device flags `--virtio-gpu`, `--virtio-gpu-gl`, `--virtio-gpu-venus`, and `--virtio-vga` are mutually exclusive; the two 3D flags are incompatible with `--headless` and `--vnc`. See [the VirGL protocol](overlay/docs/VIRGL.md) for the lower-level device API.
 
 ## License
 

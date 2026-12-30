@@ -21,12 +21,19 @@ files=(
     kernel/src/virtio_gpu.rs
     kernel/src/virtio_gpu/abi.rs
     kernel/src/virtio_gpu/pci.rs
+    kernel/src/virtio_gpu/venus.rs
     kernel/src/virtio_gpu/virgl.rs
     kernel/src/virtio_gpu/virgl_user.rs
+    app-rt/include/dlos_gl.h
+    app-rt/src/opengl.rs
+    app-rt/src/opengl/backend.rs
     app-rt/src/virgl.rs
+    apps/init/src/opengl_demo.rs
     apps/init/src/virgl_demo.rs
     docs/VIRTIO_GPU.md
     docs/VIRGL.md
+    docs/OPENGL.md
+    docs/VENUS.md
     scripts/validate-virtio-gpu.py
     .claude/skills/doglinkos-build/SKILL.md
 )
@@ -44,4 +51,4 @@ for path in "${files[@]}"; do
     mkdir -p -- "$target/$(dirname -- "$path")"
     cp --no-clobber -- "$port/overlay/$path" "$target/$path"
 done
-printf 'Applied the Virtio-GPU 2D + VirGL port to %s\n' "$target"
+printf 'Applied the Virtio-GPU port (2D, VirGL, OpenGL subset, Venus smoke test) to %s\n' "$target"

@@ -11,13 +11,16 @@
 - 独立的控制队列和光标队列，支持可选 EDID、显示变化事件和 PS/2／USB HID 移动驱动的硬件光标。多个启用的输出镜像同一块固定尺寸的 framebuffer。
 - 没有支持的 GPU 时沿用 Limine framebuffer；没有 framebuffer 时可使用串口控制台。
 - 在 `virtio-gpu-gl-pci` 上，内核绘制与回读自测通过后开放 `/dev/virgl`。应用可以查询宿主能力集、管理上下文和离屏资源、上传数据、提交 VirGL 命令并回读结果。
+- [OpenGL 固定管线子集](overlay/docs/OPENGL.md)通过 VirGL 提供标准 `gl*` 入口，可离屏绘制带插值颜色的三角形并回读 RGBA。
+- [实验性 Venus 传输](overlay/docs/VENUS.md)在客户机启动时创建真实的宿主 Vulkan 实例、枚举物理设备，并释放共享响应 blob。
 
-**不改现有 syscall、libc 或 framebuffer ABI。** `sys_info(6–9)` 仍依次返回宽度、高度、CPU 可写地址和以字节计的行距，像素格式依旧是 `0x00RRGGBB`。地址和分辨率由启动时选定的显示路径决定。新增的 VirGL 协议面向可信客户机程序，不是 Mesa/OpenGL 或 Linux DRM 接口；尚不支持 Venus/Vulkan、blob 资源、独立多屏或 PCI 热插拔。
+**不改现有 syscall、libc 或 framebuffer ABI。** `sys_info(6–9)` 仍依次返回宽度、高度、CPU 可写地址和以字节计的行距，像素格式依旧是 `0x00RRGGBB`。地址和分辨率由启动时选定的显示路径决定。OpenGL 子集不是完整 OpenGL、Mesa、EGL 或 GLX；Venus 自测没有提供客户机 Vulkan ICD 或绘制与呈现 API。Linux DRM、通用 blob 管理、独立多屏或 PCI 热插拔尚未实现。
 
 ## 文件说明
 
 - [驱动主体](overlay/kernel/src/virtio_gpu.rs)、[PCI 传输层](overlay/kernel/src/virtio_gpu/pci.rs)：新增内核源码。
 - [VirGL 设备](overlay/kernel/src/virtio_gpu/virgl_user.rs)、[Rust 客户端](overlay/app-rt/src/virgl.rs)和[用户态演示](overlay/apps/init/src/virgl_demo.rs)。
+- [OpenGL 入口](overlay/app-rt/src/opengl.rs)、[C 头文件](overlay/app-rt/include/dlos_gl.h)和 [Venus 自测](overlay/kernel/src/virtio_gpu/venus.rs)。
 - [内核接入补丁](patches/doglinkos-2nd-integration.patch)：对上游控制台、输入、调度器、devfs、builder 等现有文件的改动。
 - [应用补丁脚本](scripts/apply-to-doglinkos.sh)、[QEMU 验证脚本](overlay/scripts/validate-virtio-gpu.py)和[编译 skill](overlay/.claude/skills/doglinkos-build/SKILL.md)。
 - [Virtio-GPU 接口总表](overlay/docs/VIRTIO_GPU.md)和 [VirGL 二进制协议](overlay/docs/VIRGL.md)。
@@ -59,7 +62,9 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a --server-args='-screen 0 1600x1000x24' \
   python3 -I scripts/validate-virtio-gpu.py --mode gpu-gl
 ```
 
-GL 测试默认运行五次 `virgl-demo`（可用 `--virgl-runs N` 指定 1–10 次）。测试从 GPU 回读并校验蓝底绿三角形，同时检查 QEMU 的提交、回读和上下文清理轨迹。日志、轨迹和截图（如有）保存在每次测试打印的临时目录。
+GL 测试默认运行五次 `virgl-demo`（可用 `--virgl-runs N` 指定 1–10 次）和两次 `opengl-demo`。两项都校验 GPU 回读的像素，并检查 QEMU 的提交、回读和上下文清理轨迹。日志、轨迹和截图（如有）保存在每次测试打印的临时目录。
+
+验证 Venus 时，给宿主准备匹配的 `virgl_render_server` 和可用的 Vulkan ICD（硬件或 Lavapipe），然后用同一条命令运行 `--mode gpu-venus`。这个模式还要求 `vkCreateInstance` 和物理设备枚举实际通过 Venus 完成。详见 [Venus 宿主配置和验证](overlay/docs/VENUS.md)。
 
 用本机固件交互启动 3D，无需在线下载：
 
@@ -70,7 +75,7 @@ cargo +nightly-2026-07-23 run --locked -p builder -- --boot --serial-console \
   --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd
 ```
 
-在客户机 Shell 输入 `virgl-demo`，即可通过旧 framebuffer 展示回读并校验后的三角形。builder 的 `--virtio-gpu-gl`、`--virtio-gpu` 和 `--virtio-vga` 互斥；GL 模式也不能和 `--headless` 或 `--vnc` 一起用。`/dev/virgl`、Rust 客户端 API 和八个设备操作详见 [VirGL 协议](overlay/docs/VIRGL.md)。
+在客户机 Shell 输入 `opengl-demo` 或 `virgl-demo`，即可通过旧 framebuffer 展示回读并校验后的三角形。如果宿主的 Vulkan 环境已就绪，可把 `--virtio-gpu-gl` 换成 `--virtio-gpu-venus`，执行实验性 Venus 启动自测。builder 的 `--virtio-gpu`、`--virtio-gpu-gl`、`--virtio-gpu-venus` 和 `--virtio-vga` 互斥；两个 3D 模式都不能与 `--headless` 或 `--vnc` 一起使用。底层 `/dev/virgl` 接口见 [VirGL 协议](overlay/docs/VIRGL.md)。
 
 ## 许可证
 

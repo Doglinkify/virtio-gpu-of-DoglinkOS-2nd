@@ -1,6 +1,6 @@
 ---
 name: doglinkos-build
-description: Build the DoglinkOS-2nd kernel with the Virtio-GPU 2D and VirGL port and validate it in QEMU with local UEFI firmware.
+description: Build the DoglinkOS-2nd Virtio-GPU port and validate 2D, VirGL, the OpenGL subset, and the experimental Venus transport in QEMU.
 ---
 
 Run from the patched DoglinkOS-2nd checkout root. Use `nightly-2026-07-23`, which is compatible with the pinned `x2apic` and `x86_64` dependencies. Do not change the default toolchain or `Cargo.lock` just to compile.
@@ -29,4 +29,6 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a --server-args='-screen 0 1600x1000x24' \
   python3 -I scripts/validate-virtio-gpu.py --mode gpu-gl
 ```
 
-This boots QEMU, runs `virgl-demo` in the guest shell five times, verifies rendered pixels by fenced GPU readback, and checks QEMU's command and cleanup traces. The expected guest line is `virgl-demo: triangle readback passed`. The GL mode does not use QMP screenshots. To test interactively, use the builder's `--virtio-gpu-gl` flag rather than `--headless` or `--vnc` and enter `virgl-demo` in the guest. See `docs/VIRGL.md` for the launch command and device protocol.
+This runs `virgl-demo` five times and `opengl-demo` twice in the guest shell, compares GPU readback pixels and checks QEMU's submission, transfer, and cleanup traces. The GL mode does not use QMP screenshots. To test interactively, use `--virtio-gpu-gl` and enter the demo commands in the guest shell. See `docs/VIRGL.md` and `docs/OPENGL.md`.
+
+For `--mode gpu-venus` (builder: `--virtio-gpu-venus`), also provide a matching `virgl_render_server` and a working host Vulkan ICD. If they are not installed at their standard locations, set `RENDER_SERVER_EXEC_PATH` to the render server and `VK_DRIVER_FILES` to the ICD JSON (for software testing, Lavapipe). Run the same Xvfb command with `--mode gpu-venus`. The guest must report `Venus Vulkan instance/enumeration passed`, and the two graphics demos must still pass. See `docs/VENUS.md`. Neither graphical flag supports `--headless` or `--vnc`.

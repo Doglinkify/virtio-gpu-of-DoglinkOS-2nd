@@ -10,6 +10,8 @@ use super::Error;
 const COMMON: u8 = 1;
 const NOTIFY: u8 = 2;
 const DEVICE: u8 = 4;
+const SHARED_MEMORY: u8 = 8;
+const GPU_HOST_VISIBLE: u8 = 1;
 const VENDOR_CAP: u8 = 9;
 const MEM_ENABLE: u16 = 1 << 1;
 const BUS_MASTER: u16 = 1 << 2;
@@ -20,6 +22,7 @@ const DRIVER_OK: u8 = 4;
 const FEATURES_OK: u8 = 8;
 const NEEDS_RESET: u8 = 64;
 const POLL_LIMIT: usize = 2_000_000;
+const SLOW_POLL_LIMIT: usize = 40_000_000;
 
 pub(super) const HEADER: usize = 24;
 const QUEUE_SIZE: u16 = 2;
@@ -33,6 +36,7 @@ pub(super) struct Pci {
     common: Registers,
     notify: MmioRange,
     device: Registers,
+    host_visible: Option<MmioRange>,
     notify_multiplier: u32,
 }
 
@@ -41,23 +45,35 @@ impl Pci {
         let mut common = None;
         let mut notify = None;
         let mut device = None;
+        let mut host_visible = None;
         for cap in cfg.capabilities().filter(|cap| cap.id == VENDOR_CAP) {
             let at = cap.offset as usize;
             let size = cfg.read_u8(at + 2) as usize;
             if size < 16 || at + size > 256 {
                 continue;
             }
-            let region = Region {
+            let kind = cfg.read_u8(at + 3);
+            let mut region = Region {
                 bar: cfg.read_u8(at + 4),
-                offset: cfg.read_u32(at + 8),
-                len: cfg.read_u32(at + 12),
+                offset: u64::from(cfg.read_u32(at + 8)),
+                len: u64::from(cfg.read_u32(at + 12)),
             };
-            match cfg.read_u8(at + 3) {
+            match kind {
                 COMMON if common.is_none() && region.len >= 56 => common = Some(region),
                 NOTIFY if notify.is_none() && size >= 20 && region.len >= 2 => {
                     notify = Some((region, cfg.read_u32(at + 16)));
                 }
                 DEVICE if device.is_none() && region.len >= 16 => device = Some(region),
+                SHARED_MEMORY if size >= 24 && cfg.read_u8(at + 5) == GPU_HOST_VISIBLE => {
+                    region.offset |= u64::from(cfg.read_u32(at + 16)) << 32;
+                    region.len |= u64::from(cfg.read_u32(at + 20)) << 32;
+                    if region.len != 0
+                        && region.offset % PAGE_SIZE as u64 == 0
+                        && region.len % PAGE_SIZE as u64 == 0
+                    {
+                        host_visible = Some(region);
+                    }
+                }
                 _ => {}
             }
         }
@@ -66,22 +82,36 @@ impl Pci {
             notify.ok_or(Error::Capabilities)?,
             device.ok_or(Error::Capabilities)?,
         );
-        let bars = probe_bars(cfg, &[common, notify, device]);
+        let bars = probe_bars(
+            cfg,
+            &[Some(common), Some(notify), Some(device), host_visible],
+        );
         let common = common.range(&bars)?.map(0, 56, 4)?;
         let notify = notify.range(&bars)?;
         let device = device.range(&bars)?.map(0, 16, 4)?;
+        let host_visible = host_visible.and_then(|r| r.range(&bars).ok());
         unsafe { cfg.update_command(MEM_ENABLE | BUS_MASTER | INTX_DISABLE, 0) };
         Ok(Self {
             common,
             notify,
             device,
+            host_visible,
             notify_multiplier,
         })
     }
 
+    pub fn host_visible_size(&self) -> u64 {
+        self.host_visible.as_ref().map_or(0, |range| range.len)
+    }
+
+    pub fn map_host_visible(&self, offset: u64, len: usize) -> Result<MmioMapping, Error> {
+        let window = self.host_visible.as_ref().ok_or(Error::Capabilities)?;
+        window.map(offset, len, PAGE_SIZE as u64).map(|map| map.0)
+    }
+
     pub fn reset(&self) -> bool {
         self.common.write8(20, 0);
-        wait(|| self.common.read8(20) == 0)
+        wait(POLL_LIMIT, || self.common.read8(20) == 0)
     }
 
     pub fn negotiate(&self, supported: u32) -> Result<u32, Error> {
@@ -191,6 +221,7 @@ impl Queue {
         capacity: usize,
         fence_id: u64,
         context: u32,
+        ring: Option<u8>,
     ) -> Result<&[u8], Error> {
         pci.check_status()?;
         if self.pending
@@ -210,8 +241,14 @@ impl Queue {
             write_volatile(request.cast::<u32>(), opcode);
             write_volatile(request.add(16).cast::<u32>(), context);
             if fence_id != 0 {
-                write_volatile(request.add(4).cast::<u32>(), 1);
+                write_volatile(
+                    request.add(4).cast::<u32>(),
+                    if ring.is_some() { 3 } else { 1 },
+                );
                 write_volatile(request.add(8).cast::<u64>(), fence_id);
+                if let Some(ring) = ring {
+                    write_volatile(request.add(20), ring);
+                }
             }
             copy_nonoverlapping(payload.as_ptr(), request.add(HEADER), payload.len());
             write_desc(
@@ -231,7 +268,13 @@ impl Queue {
         fence(Ordering::SeqCst);
         self.notify.write16(0, self.index);
         let used = unsafe { base.add(USED + 2).cast::<u16>() };
-        if !wait(|| unsafe { read_volatile(used) == self.submitted }) {
+        // A host driver may initialize Vulkan here, and QEMU unmaps blobs after an RCU grace period.
+        let limit = if ring.is_some() || opcode == super::venus::UNMAP_BLOB {
+            SLOW_POLL_LIMIT
+        } else {
+            POLL_LIMIT
+        };
+        if !wait(limit, || unsafe { read_volatile(used) == self.submitted }) {
             return Err(Error::Timeout);
         }
         fence(Ordering::Acquire);
@@ -257,8 +300,8 @@ unsafe fn write_desc(base: *mut u8, addr: u64, len: u32, flags: u16, next: u16) 
     }
 }
 
-fn wait(mut ready: impl FnMut() -> bool) -> bool {
-    for _ in 0..POLL_LIMIT {
+fn wait(limit: usize, mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..limit {
         if ready() {
             return true;
         }
@@ -297,8 +340,8 @@ impl Registers {
 #[derive(Clone, Copy)]
 struct Region {
     bar: u8,
-    offset: u32,
-    len: u32,
+    offset: u64,
+    len: u64,
 }
 
 type Bar = Option<(u64, u64)>;
@@ -310,20 +353,20 @@ impl Region {
             .copied()
             .flatten()
             .ok_or(Error::Capabilities)?;
-        let offset = u64::from(self.offset);
-        if offset + u64::from(self.len) > size {
+        if self
+            .offset
+            .checked_add(self.len)
+            .is_none_or(|end| end > size)
+        {
             return Err(Error::Capabilities);
         }
-        let addr = base.checked_add(offset).ok_or(Error::Capabilities)?;
-        if addr
-            .checked_add(u64::from(self.len))
-            .is_none_or(|end| end > 1 << 52)
-        {
+        let addr = base.checked_add(self.offset).ok_or(Error::Capabilities)?;
+        if addr.checked_add(self.len).is_none_or(|end| end > 1 << 52) {
             return Err(Error::Capabilities);
         }
         Ok(MmioRange {
             base: addr,
-            len: u64::from(self.len),
+            len: self.len,
         })
     }
 }
@@ -335,14 +378,22 @@ struct MmioRange {
 
 impl MmioRange {
     fn map(&self, offset: u64, len: usize, align: u64) -> Result<Registers, Error> {
-        if offset
-            .checked_add(len as u64)
-            .is_none_or(|end| end > self.len)
+        if len == 0
+            || offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.len)
         {
             return Err(Error::Capabilities);
         }
         let addr = self.base + offset;
-        if addr % align != 0 {
+        let direct_map = crate::mm::phys_to_virt(0);
+        if addr % align != 0
+            || [addr, addr + len as u64 - 1].into_iter().any(|physical| {
+                physical
+                    .checked_add(direct_map)
+                    .is_none_or(|virt| x86_64::VirtAddr::try_new(virt).is_err())
+            })
+        {
             return Err(Error::Capabilities);
         }
         unsafe { MmioMapping::map(addr, len) }
@@ -351,7 +402,7 @@ impl MmioRange {
     }
 }
 
-fn probe_bars(cfg: &PCIConfigSpace, needed: &[Region]) -> [Bar; 6] {
+fn probe_bars(cfg: &PCIConfigSpace, needed: &[Option<Region>]) -> [Bar; 6] {
     let mut bars = [None; 6];
     if cfg.read_u8(0x0e) & 0x7f != 0 {
         return bars;
@@ -365,7 +416,12 @@ fn probe_bars(cfg: &PCIConfigSpace, needed: &[Region]) -> [Bar; 6] {
         let low = cfg.read_u32(at);
         let wide = low & 7 == 4;
         let valid = low & 7 == 0 || (wide && bar + 1 < bars.len());
-        if valid && needed.iter().any(|region| region.bar as usize == bar) {
+        if valid
+            && needed
+                .iter()
+                .flatten()
+                .any(|region| region.bar as usize == bar)
+        {
             let high = if wide { cfg.read_u32(at + 4) } else { 0 };
             let mask = unsafe {
                 cfg.write_u32(at, u32::MAX);

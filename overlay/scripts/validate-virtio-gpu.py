@@ -63,9 +63,11 @@ def run(args, work):
     qmp_path = work / "qmp.sock"
     vars_image = work / "OVMF_VARS.fd"
     shutil.copyfile(args.ovmf_vars, vars_image)
-    native = args.mode in ("gpu", "gpu-no-edid", "gpu-gl")
-    display = "sdl,gl=on" if args.mode == "gpu-gl" else "none"
+    gl = args.mode in ("gpu-gl", "gpu-venus")
+    native = gl or args.mode in ("gpu", "gpu-no-edid")
+    display = "sdl,gl=on" if gl else "none"
     video = {
+        "gpu-venus": ["-vga", "none", "-device", "virtio-gpu-gl-pci,hostmem=256M,blob=on,venus=on"],
         "gpu-gl": ["-vga", "none", "-device", "virtio-gpu-gl-pci"],
         "gpu": ["-vga", "none", "-device", "virtio-gpu-pci"],
         "gpu-no-edid": ["-vga", "none", "-device", "virtio-gpu-pci,edid=off"],
@@ -73,9 +75,13 @@ def run(args, work):
         "std": ["-vga", "std"],
         "no-display": ["-vga", "none"],
     }[args.mode]
+    machine = ["-machine", "q35"]
+    if args.mode == "gpu-venus":
+        machine = ["-object", "memory-backend-memfd,id=guestmem,size=256M,share=on",
+                   "-machine", "q35,memory-backend=guestmem"]
     with serial.open("wb") as log:
         command = [
-            args.qemu, "-machine", "q35", "-m", "256M", "-cpu", "qemu64,+x2apic",
+            args.qemu, *machine, "-m", "256M", "-cpu", "qemu64,+x2apic",
             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={args.ovmf}",
             "-drive", f"if=pflash,unit=1,format=raw,file={vars_image}",
             "-device", "ahci,id=dlos",
@@ -101,6 +107,21 @@ def run(args, work):
                     proc.stdin.write(data)
                     proc.stdin.flush()
 
+                def shell_command(name, expected):
+                    before = serial.stat().st_size
+                    send(name + b"\n")
+
+                    def done():
+                        serial_has(PROMPT)
+                        new = serial.read_bytes()[before:]
+                        if name + b": FAILED" in new or (
+                            b"/dev/virgl unavailable" in new and b"unavailable" not in expected
+                        ):
+                            raise RuntimeError(new.decode(errors="replace"))
+                        return PROMPT in new.partition(expected)[2]
+
+                    wait_for(done, proc, name.decode())
+
                 wait_for(lambda: serial_has(PROMPT), proc, "DoglinkOS shell")
                 send(b"sysinfo\n")
                 wait_for(lambda: serial_has(b"Current kernel ticks:"), proc, "sysinfo")
@@ -113,11 +134,15 @@ def run(args, work):
 
                 virtio = native or args.mode == "virtio-vga"
                 if virtio:
-                    assert (width, height, pitch) == (1280, 800, 5120)
+                    if (width, height, pitch) != (1280, 800, 5120):
+                        raise RuntimeError(f"Unexpected framebuffer {(width, height, pitch)}:\n" +
+                                           data[-4096:].decode(errors="replace"))
                     edid = b"0 EDID" if args.mode == "gpu-no-edid" else b"1 EDID"
                     assert b"virtio-gpu: 2D scanout initialized" in data and edid in data
-                    if args.mode == "gpu-gl":
+                    if gl:
                         assert b"VirGL render/readback passed" in data
+                    if args.mode == "gpu-venus" and b"Venus Vulkan instance/enumeration passed" not in data:
+                        raise RuntimeError(data[-4096:].decode(errors="replace"))
                 else:
                     assert width and height and b"virtio-gpu:" not in data
 
@@ -125,33 +150,34 @@ def run(args, work):
                     sock.settimeout(5)
                     sock.connect(str(qmp_path))
                     qmp = Qmp(sock)
-                    if args.mode == "gpu-gl":
-                        # Verify the shell client independently of the kernel boot self-test.
-                        for attempt in range(args.virgl_runs):
-                            before = serial.stat().st_size
-                            send(b"virgl-demo\n")
-
-                            def done():
-                                serial_has(PROMPT)
-                                new = serial.read_bytes()[before:]
-                                if b"virgl-demo: FAILED" in new or b"virgl-demo: /dev/virgl unavailable" in new:
-                                    raise RuntimeError(new.decode(errors="replace"))
-                                return b"virgl-demo: triangle readback passed" in new and PROMPT in new
-
-                            wait_for(done, proc, f"userspace VirGL run {attempt + 1}")
+                    if gl:
+                        for _ in range(args.virgl_runs):
+                            shell_command(b"virgl-demo", b"virgl-demo: triangle readback passed")
+                        before = trace.stat().st_size
+                        for _ in range(2):
+                            shell_command(b"opengl-demo", b"opengl-demo: fixed-function GPU readback passed")
                         trace_data = trace.read_bytes()
+                        gl_trace = trace_data[before:]
+                        assert gl_trace.count(b"virtio_gpu_cmd_ctx_submit ctx 0x100") >= 6
+                        assert gl_trace.count(b"virtio_gpu_cmd_res_xfer_fromh_3d res 0x100") >= 6
+                        assert gl_trace.count(b"virtio_gpu_cmd_ctx_destroy ctx 0x100") >= 2
                         assert b"virtio_gpu_cmd_res_xfer_fromh_3d res 0x3" in trace_data
                         assert b"virtio_gpu_cmd_ctx_submit ctx 0x100" in trace_data
                         assert b"virtio_gpu_cmd_res_xfer_fromh_3d res 0x100" in trace_data
                         assert b"virtio_gpu_cmd_ctx_destroy ctx 0x100" in trace_data
                         assert b"virtio_gpu_cmd_ctx_destroy ctx 0x101" in trace_data
+                        if args.mode == "gpu-venus":
+                            assert b"virtio_gpu_cmd_res_create_blob res 0x4" in trace_data
+                            assert trace_data.count(b"virtio_gpu_cmd_ctx_submit ctx 0x2,") >= 4
+                            assert b"virtio_gpu_cmd_ctx_destroy ctx 0x2\n" in trace_data
+                            assert b"virtio_gpu_cmd_res_unref res 0x4\n" in trace_data
                         qmp.command("quit")
                         proc.wait(timeout=5)
                         return
 
                     if args.mode == "gpu":
-                        send(b"virgl-demo\n")
-                        wait_for(lambda: serial_has(b"virgl-demo: /dev/virgl unavailable"), proc, "2D-only device gate")
+                        for demo in (b"virgl-demo", b"opengl-demo"):
+                            shell_command(demo, demo + b": /dev/virgl unavailable")
 
                     shell = work / "shell.ppm"
                     def visible_shell():
@@ -217,7 +243,7 @@ def main():
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF/OVMF_CODE_4M.fd"))
     parser.add_argument("--ovmf-vars", type=Path, default=Path("/usr/share/OVMF/OVMF_VARS_4M.fd"),
                         help="matching OVMF VARS template (copied for each run)")
-    parser.add_argument("--mode", choices=("gpu", "gpu-no-edid", "gpu-gl", "virtio-vga", "std", "no-display"), default="gpu")
+    parser.add_argument("--mode", choices=("gpu", "gpu-no-edid", "gpu-gl", "gpu-venus", "virtio-vga", "std", "no-display"), default="gpu")
     parser.add_argument("--virgl-runs", type=int, default=5, choices=range(1, 11),
                         help="repeat the userspace demo to check resource reuse")
     args = parser.parse_args()

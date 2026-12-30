@@ -1,37 +1,40 @@
 diff --git a/app-rt/src/lib.rs b/app-rt/src/lib.rs
-index 20fa3fa..d6b1148 100644
+index 20fa3fa..ce17e94 100644
 --- a/app-rt/src/lib.rs
 +++ b/app-rt/src/lib.rs
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,8 @@
  #![no_std]
 
++pub mod opengl;
 +pub mod virgl;
 +
  pub fn sys_test() {
      unsafe {
          core::arch::asm!(
 diff --git a/apps/init/src/main.rs b/apps/init/src/main.rs
-index aec42fa..342a4c2 100644
+index aec42fa..ae752c6 100644
 --- a/apps/init/src/main.rs
 +++ b/apps/init/src/main.rs
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,8 @@
  mod icmp;
  mod netdump;
  mod netdump2;
++mod opengl_demo;
 +mod virgl_demo;
 
  use dlos_app_rt::*;
 
-@@ -61,6 +62,8 @@ fn print_help() {
+@@ -61,6 +63,9 @@ fn print_help() {
      println!("  exit               Exit the shell");
      println!("  sysinfo            Show system information");
      println!("  echo <text>        Print text");
 +    println!("  virgl-demo         Render and read back a VirGL triangle");
++    println!("  opengl-demo        Verify the OpenGL fixed-function subset");
 +    println!("  fbtest             Draw a framebuffer test pattern; press Enter to return");
      println!("  clear              Clear the screen");
      println!("  disk-read          Read from /dev/disk0");
      println!("  nvme-read          Read from /dev/nvme0-0");
-@@ -98,6 +101,26 @@ fn print_help() {
+@@ -98,6 +103,26 @@ fn print_help() {
      println!("  upppd              PPPoS user-space network service over /dev/serial");
  }
 
@@ -58,22 +61,24 @@ index aec42fa..342a4c2 100644
  fn shell_main_loop() {
      let mut buf = [0u8; 128];
      loop {
-@@ -131,6 +154,10 @@ fn shell_main_loop() {
+@@ -131,6 +156,12 @@ fn shell_main_loop() {
              println!("Current kernel ticks: {}", sys_info(3).unwrap());
          } else if let Some(content) = cmd.strip_prefix("echo ") {
              println!("{content}");
 +        } else if cmd == "virgl-demo" {
 +            virgl_demo::run();
++        } else if cmd == "opengl-demo" {
++            opengl_demo::run();
 +        } else if cmd == "fbtest" {
 +            framebuffer_test();
          } else if cmd == "clear" {
              print!("\x1b[H\x1b[2J\x1b[3J");
          } else if cmd == "disk-read" {
 diff --git a/builder/src/main.rs b/builder/src/main.rs
-index 395f1eb..7ae7858 100644
+index 395f1eb..f713315 100644
 --- a/builder/src/main.rs
 +++ b/builder/src/main.rs
-@@ -82,6 +82,26 @@ struct Args {
+@@ -82,6 +82,30 @@ struct Args {
      #[argh(description = "build with a serial+TTY kernel console for headless validation")]
      serial_console: bool,
 
@@ -84,6 +89,10 @@ index 395f1eb..7ae7858 100644
 +    #[argh(switch)]
 +    #[argh(description = "use a native virtio-gpu-gl-pci display with VirGL")]
 +    virtio_gpu_gl: bool,
++
++    #[argh(switch)]
++    #[argh(description = "enable the experimental Venus Vulkan boot smoke test")]
++    virtio_gpu_venus: bool,
 +
 +    #[argh(switch)]
 +    #[argh(description = "use virtio-vga with VGA firmware compatibility")]
@@ -100,26 +109,34 @@ index 395f1eb..7ae7858 100644
      #[argh(switch)]
      #[argh(description = "emulate a Realtek RTL8139 network card instead of a default Intel one")]
      rtl_nic: bool,
-@@ -89,6 +109,18 @@ struct Args {
+@@ -89,6 +113,26 @@ struct Args {
 
  fn main() {
      let args: Args = argh::from_env();
-+    let gpu_count = [args.virtio_gpu, args.virtio_gpu_gl, args.virtio_vga]
-+        .into_iter()
-+        .filter(|&enabled| enabled)
-+        .count();
++    let gpu_count = [
++        args.virtio_gpu,
++        args.virtio_gpu_gl,
++        args.virtio_gpu_venus,
++        args.virtio_vga,
++    ]
++    .into_iter()
++    .filter(|&enabled| enabled)
++    .count();
 +    if gpu_count > 1 {
-+        eprintln!("select only one of --virtio-gpu, --virtio-gpu-gl and --virtio-vga");
++        eprintln!(
++            "select only one of --virtio-gpu, --virtio-gpu-gl, --virtio-gpu-venus and --virtio-vga"
++        );
 +        std::process::exit(2);
 +    }
-+    if args.virtio_gpu_gl && (args.headless || args.vnc) {
-+        eprintln!("--virtio-gpu-gl requires an SDL/OpenGL display (use Xvfb for headless tests)");
++    let gl = args.virtio_gpu_gl || args.virtio_gpu_venus;
++    if gl && (args.headless || args.vnc) {
++        eprintln!("VirGL and Venus require an SDL/OpenGL display (use Xvfb for unattended tests)");
 +        std::process::exit(2);
 +    }
      let img_path = build_img(args.serial_console);
      let usb_storage_path = args.usb_storage_image.clone().unwrap_or_else(|| {
          Path::new(env!("CARGO_MANIFEST_DIR"))
-@@ -104,13 +136,29 @@ fn main() {
+@@ -104,14 +148,38 @@ fn main() {
      if args.boot {
          let mut cmd = Command::new("qemu-system-x86_64");
 
@@ -127,6 +144,8 @@ index 395f1eb..7ae7858 100644
 -            .expect("failed to update prebuilt")
 -            .get_file(Arch::X64, FileType::Code);
 -        let ovmf_config = format!("if=pflash,format=raw,file={}", ovmf_path.display());
+-
+-        cmd.arg("-machine").arg("q35");
 +        let ovmf_path = args.ovmf_code.unwrap_or_else(|| {
 +            Prebuilt::fetch(Source::LATEST, "target/ovmf")
 +                .expect("failed to update prebuilt")
@@ -141,31 +160,39 @@ index 395f1eb..7ae7858 100644
 +            std::fs::copy(template, vars.path()).expect("copy OVMF VARS template");
 +            vars
 +        });
-
-         cmd.arg("-machine").arg("q35");
++
++        let memory = args.memory.as_deref().unwrap_or("256m");
++        if args.virtio_gpu_venus {
++            cmd.arg("-object").arg(format!(
++                "memory-backend-memfd,id=guestmem,size={memory},share=on"
++            ));
++            cmd.args(["-machine", "q35,memory-backend=guestmem"]);
++        } else {
++            cmd.args(["-machine", "q35"]);
++        }
          cmd.arg("-drive").arg(ovmf_config);
+-        cmd.arg("-m").arg(args.memory.as_deref().unwrap_or("256m"));
 +        if let Some(vars) = &vars_image {
 +            cmd.arg("-drive").arg(format!(
 +                "if=pflash,unit=1,format=raw,file={}",
 +                vars.path().display()
 +            ));
 +        }
-         cmd.arg("-m").arg(args.memory.as_deref().unwrap_or("256m"));
++        cmd.arg("-m").arg(memory);
          cmd.arg("-smp").arg(format!("cores={}", args.cores));
          cmd.arg("-cpu").arg("qemu64,+x2apic");
-@@ -147,6 +195,20 @@ fn main() {
+
+@@ -147,6 +215,18 @@ fn main() {
          if args.vnc {
              cmd.arg("-vnc").arg(":1");
          }
-+        if args.virtio_gpu_gl {
-+            cmd.args([
-+                "-vga",
-+                "none",
-+                "-device",
-+                "virtio-gpu-gl-pci",
-+                "-display",
-+                "sdl,gl=on",
-+            ]);
++        if gl {
++            let device = if args.virtio_gpu_venus {
++                "virtio-gpu-gl-pci,hostmem=256M,blob=on,venus=on"
++            } else {
++                "virtio-gpu-gl-pci"
++            };
++            cmd.args(["-vga", "none", "-device", device, "-display", "sdl,gl=on"]);
 +        } else if args.virtio_gpu {
 +            cmd.args(["-vga", "none", "-device", "virtio-gpu-pci"]);
 +        } else if args.virtio_vga {
@@ -174,7 +201,7 @@ index 395f1eb..7ae7858 100644
          if args.headless {
              cmd.arg("-display").arg("none");
          }
-@@ -195,8 +257,11 @@ fn main() {
+@@ -195,8 +275,11 @@ fn main() {
              cmd.arg("-netdev").arg("user,id=net0");
          }
 
@@ -299,7 +326,7 @@ index 688eeb0..eba6e94 100644
 +pub mod virtio_gpu;
  pub mod xhci;
 diff --git a/kernel/src/main.rs b/kernel/src/main.rs
-index e70b1bc..393f327 100644
+index e70b1bc..4ca6581 100644
 --- a/kernel/src/main.rs
 +++ b/kernel/src/main.rs
 @@ -18,6 +18,7 @@ use DoglinkOS_2nd::pcie::enumrate::test as test_pcie;
@@ -310,7 +337,7 @@ index e70b1bc..393f327 100644
  use DoglinkOS_2nd::xhci::init as init_xhci;
  use DoglinkOS_2nd::xhci::test as test_xhci;
  use core::arch::asm;
-@@ -41,7 +42,23 @@ static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
+@@ -41,7 +42,37 @@ static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
  extern "C" fn kmain() -> ! {
      assert!(BASE_REVISION.is_supported());
      init_mm();
@@ -327,6 +354,20 @@ index e70b1bc..393f327 100644
 +                    "[INFO] virtio-gpu: VirGL render/readback passed (capset {capset}, version {version})"
 +                );
 +            }
++            match display.venus {
++                Some(Ok(info)) => println!(
++                    "[INFO] virtio-gpu: Venus Vulkan instance/enumeration passed (API {}.{}.{}, {} physical device(s), {} MiB host-visible)",
++                    (info.api_version >> 22) & 0x7f,
++                    (info.api_version >> 12) & 0x3ff,
++                    info.api_version & 0xfff,
++                    info.physical_devices,
++                    info.host_visible_bytes >> 20,
++                ),
++                Some(Err(error)) => {
++                    println!("[WARN] virtio-gpu: Venus smoke test unavailable: {error:?}")
++                }
++                None => {}
++            }
 +        }
 +        Ok(None) => {}
 +        Err(error) => println!("[WARN] virtio-gpu: initialization failed: {error:?}"),
@@ -334,15 +375,70 @@ index e70b1bc..393f327 100644
      println!(
          r"  ____                   _   _           _       ___    ____            ____                _
  |  _ \    ___     __ _  | | (_)  _ __   | | __  / _ \  / ___|          |___ \   _ __     __| |
-@@ -99,6 +116,7 @@ extern "C" fn kmain() -> ! {
-             } else {
-                 loop {
-                     DoglinkOS_2nd::inputdev::poll_once();
-+                    virtio_gpu::poll();
-                 }
-             }
+@@ -71,36 +102,36 @@ extern "C" fn kmain() -> ! {
+     init_vfs();
+     init_sse();
+     init_task();
+-    // println!("[INFO] kmain: all things ok, let's start!");
+-    let fork_result: u64;
++    const INIT: &str = "/sbin/doglinked";
+     unsafe {
++        // Both continuations share the boot stack until exec gives PID 1 a user stack.
+         asm!(
++            "mov eax, 2",
++            "int 0x80",
++            "test rcx, rcx",
++            "jnz 2f",
++            "mov ecx, {init_len}",
++            "mov eax, 3",
+             "int 0x80",
+-            in("rax") 2, // sys_fork
+-            out("rcx") fork_result,
++            "mov eax, 4",
++            "int 0x80",
++            "ud2",
++            "2:",
++            "mov eax, 11",
++            "mov edi, 10",
++            "int 0x80",
++            init_len = const INIT.len(),
++            inlateout("rdi") INIT.as_ptr() => _,
++            out("rax") _,
++            out("rcx") _,
+         );
+-        if fork_result == 0 {
+-            asm!(
+-                "int 0x80",
+-                in("rax") 3, // sys_exec
+-                in("rdi") "/sbin/doglinked".as_ptr(),
+-                in("rcx") "/sbin/doglinked".len(),
+-            );
+-            unreachable!();
+-        } else {
+-            asm!(
+-                "int 0x80",
+-                in("rax") 11, // sys_info
+-                in("rdi") 10, // back to ring 0
+-                out("rcx") _,
+-            );
+-            if !DoglinkOS_2nd::vfs::has_cmdline_flag("ps2_poll") {
+-                idle();
+-            } else {
+-                loop {
+-                    DoglinkOS_2nd::inputdev::poll_once();
+-                }
+-            }
++    }
++    if !DoglinkOS_2nd::vfs::has_cmdline_flag("ps2_poll") {
++        idle();
++    } else {
++        loop {
++            DoglinkOS_2nd::inputdev::poll_once();
++            virtio_gpu::poll();
          }
-@@ -134,6 +152,7 @@ fn idle() -> ! {
+     }
+ }
+@@ -134,6 +165,7 @@ fn idle() -> ! {
      loop {
          // DoglinkOS_2nd::net::poll();
          DoglinkOS_2nd::xhci::poll();

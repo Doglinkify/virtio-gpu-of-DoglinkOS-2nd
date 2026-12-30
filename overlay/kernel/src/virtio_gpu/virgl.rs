@@ -25,36 +25,56 @@ const VIRGL_SET_FRAMEBUFFER: u32 = 5;
 const VIRGL_CLEAR: u32 = 7;
 const VIRGL_CLEAR_COLOR0: u32 = 1 << 2;
 
+#[derive(Clone, Copy)]
+pub(super) struct Capset {
+    pub id: u32,
+    pub version: u32,
+    pub len: usize,
+}
+
 impl Gpu {
+    pub(super) fn capset_info(&mut self, index: u32) -> Result<Capset, Error> {
+        let mut query = [0; 8];
+        put_u32(&mut query, 0, index);
+        let info = self.control(GET_CAPSET_INFO, &query, HEADER + 16, OK_CAPSET_INFO)?;
+        if info.len() != HEADER + 16 {
+            return Err(Error::Queue);
+        }
+        Ok(Capset {
+            id: get_u32(info, HEADER),
+            version: get_u32(info, HEADER + 4),
+            len: get_u32(info, HEADER + 8) as usize,
+        })
+    }
+
+    pub(super) fn capset_payload(&mut self, capset: Capset) -> Result<&[u8], Error> {
+        let mut query = [0; 8];
+        put_u32(&mut query, 0, capset.id);
+        put_u32(&mut query, 4, capset.version);
+        let response = self.control(GET_CAPSET, &query, HEADER + capset.len, OK_CAPSET)?;
+        if response.len() != HEADER + capset.len {
+            return Err(Error::Queue);
+        }
+        Ok(&response[HEADER..])
+    }
+
     fn virgl_capset(&mut self) -> Result<(u32, u32), Error> {
         let mut best = None;
         for index in 0..self.pci.capset_count().min(32) {
-            let mut query = [0; 8];
-            put_u32(&mut query, 0, index);
-            let info = self.control(GET_CAPSET_INFO, &query, HEADER + 16, OK_CAPSET_INFO)?;
-            if info.len() != HEADER + 16 {
-                return Err(Error::Virgl);
-            }
-            let id = get_u32(info, HEADER);
-            let version = get_u32(info, HEADER + 4);
-            let bytes = get_u32(info, HEADER + 8) as usize;
-            if matches!(id, 1 | 2)
-                && version != 0
-                && (4..=3072).contains(&bytes)
-                && best.is_none_or(|(previous, _, _)| id > previous)
+            let info = self.capset_info(index)?;
+            if matches!(info.id, 1 | 2)
+                && info.version != 0
+                && (4..=3072).contains(&info.len)
+                && best.is_none_or(|previous: Capset| info.id > previous.id)
             {
-                best = Some((id, version, bytes));
+                best = Some(info);
             }
         }
-        let (id, version, bytes) = best.ok_or(Error::Virgl)?;
-        let mut query = [0; 8];
-        put_u32(&mut query, 0, id);
-        put_u32(&mut query, 4, version);
-        let response = self.control(GET_CAPSET, &query, HEADER + bytes, OK_CAPSET)?;
-        if response.len() != HEADER + bytes || response[HEADER..].iter().all(|&byte| byte == 0) {
+        let capset = best.ok_or(Error::Virgl)?;
+        if self.capset_payload(capset)?.iter().all(|&byte| byte == 0) {
             return Err(Error::Virgl);
         }
-        Ok((id, version))
+        Ok((capset.id, capset.version))
     }
 
     pub(super) fn virgl_selftest(&mut self) -> Result<(u32, u32), Error> {

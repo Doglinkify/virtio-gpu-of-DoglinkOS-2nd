@@ -1,6 +1,8 @@
 pub mod abi;
 mod pci;
+mod venus;
 mod virgl;
+pub use venus::VenusInfo;
 pub(crate) mod virgl_user;
 
 use core::sync::atomic::{AtomicIsize, Ordering};
@@ -56,6 +58,8 @@ pub enum Error {
     Dma,
     Display,
     Virgl,
+    Venus(&'static str),
+    VenusVk { command: u32, code: i32 },
     Response { command: u32, code: u32 },
 }
 
@@ -65,6 +69,7 @@ pub struct InitInfo {
     pub scanouts: u32,
     pub edid: u32,
     pub virgl: Option<(u32, u32)>,
+    pub venus: Option<Result<VenusInfo, Error>>,
 }
 
 struct Gpu {
@@ -116,7 +121,11 @@ impl Gpu {
             last_present: 0,
             failed: false,
         };
-        gpu.features = gpu.pci.negotiate(FEATURE_EDID | virgl::FEATURE)?;
+        let mut features = FEATURE_EDID | virgl::FEATURE;
+        if gpu.pci.host_visible_size() >= PAGE_SIZE as u64 {
+            features |= venus::FEATURES;
+        }
+        gpu.features = gpu.pci.negotiate(features)?;
         gpu.control = Some(gpu.pci.queue(0)?);
         gpu.cursor = Some(gpu.pci.queue(1)?);
         gpu.pci.start()?;
@@ -162,16 +171,30 @@ impl Gpu {
         capacity: usize,
         expected: u32,
     ) -> Result<&[u8], Error> {
+        self.control_with_ring(context, None, opcode, payload, capacity, expected)
+    }
+
+    fn control_with_ring(
+        &mut self,
+        context: u32,
+        ring: Option<u8>,
+        opcode: u32,
+        payload: &[u8],
+        capacity: usize,
+        expected: u32,
+    ) -> Result<&[u8], Error> {
         let fence = self.next_fence;
         self.next_fence = fence.wrapping_add(1).max(1);
         let response = self
             .control
             .as_mut()
             .ok_or(Error::Queue)?
-            .transact(&self.pci, opcode, payload, capacity, fence, context)?;
+            .transact(&self.pci, opcode, payload, capacity, fence, context, ring)?;
         let code = get_u32(response, 0);
-        if get_u32(response, 4) & 1 == 0
+        let flags = get_u32(response, 4);
+        if flags & 1 == 0
             || u64::from_le_bytes(response[8..16].try_into().unwrap()) != fence
+            || get_u32(response, 16) != context
         {
             return Err(Error::Queue);
         }
@@ -186,6 +209,22 @@ impl Gpu {
 
     fn command(&mut self, opcode: u32, payload: &[u8]) -> Result<(), Error> {
         self.control(opcode, payload, HEADER, OK_NODATA)?;
+        Ok(())
+    }
+
+    fn command_unfenced(&mut self, opcode: u32, payload: &[u8]) -> Result<(), Error> {
+        let response = self
+            .control
+            .as_mut()
+            .ok_or(Error::Queue)?
+            .transact(&self.pci, opcode, payload, HEADER, 0, 0, None)?;
+        let code = get_u32(response, 0);
+        if code != OK_NODATA {
+            return Err(Error::Response {
+                command: opcode,
+                code,
+            });
+        }
         Ok(())
     }
 
@@ -309,7 +348,7 @@ impl Gpu {
         self.cursor
             .as_mut()
             .ok_or(Error::Queue)?
-            .transact(&self.pci, opcode, &request, 0, 0, 0)?;
+            .transact(&self.pci, opcode, &request, 0, 0, 0, None)?;
         Ok(())
     }
 
@@ -409,8 +448,15 @@ pub fn init() -> Result<Option<InitInfo>, Error> {
             }
         }
     });
-    let Some(gpu) = gpu else {
+    let Some(mut gpu) = gpu else {
         return last_error.map_or(Ok(None), Err);
+    };
+    let venus = match gpu.venus_selftest() {
+        Ok(result) => result.map(Ok),
+        Err(error @ (Error::Venus(_) | Error::VenusVk { .. } | Error::Response { .. })) => {
+            Some(Err(error))
+        }
+        Err(error) => return Err(error),
     };
     let info = InitInfo {
         width: gpu.width,
@@ -418,6 +464,7 @@ pub fn init() -> Result<Option<InitInfo>, Error> {
         scanouts: gpu.active.count_ones(),
         edid: gpu.edid.count_ones(),
         virgl: gpu.virgl,
+        venus,
     };
     let desktop = gpu.desktop.as_ref().ok_or(Error::Dma)?;
     FRAMEBUFFER.call_once(|| FrameBuffer {

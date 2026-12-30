@@ -10,26 +10,29 @@
 | --- | --- | --- |
 | builder | `--virtio-gpu` | 使用 `-vga none -device virtio-gpu-pci`。 |
 | builder | `--virtio-gpu-gl` | 使用 `virtio-gpu-gl-pci` 与 SDL/OpenGL；与 `--headless`、`--vnc` 不兼容。 |
-| builder | `--virtio-vga` | 使用支持固件 VGA 的 Virtio GPU。与以上两种设备选项互斥。 |
+| builder | `--virtio-gpu-venus` | 使用 `virtio-gpu-gl-pci,hostmem=256M,blob=on,venus=on` 和共享 memfd 客户机内存，执行 [Venus Vulkan 启动自测](VENUS.md)。与 `--headless`、`--vnc` 不兼容。 |
+| builder | `--virtio-vga` | 使用支持固件 VGA 的 Virtio GPU。四个设备选项互斥。 |
 | builder | `--ovmf-code PATH` | 使用指定的只读本地 OVMF CODE 镜像，无需联网下载。 |
 | builder | `--ovmf-vars PATH` | 每次启动复制一份匹配的 OVMF VARS 模板，不修改模板。 |
 | DoglinkOS Shell | `fbtest` | 用旧的 `sys_info(6–9)` 直接绘制红绿蓝测试条；按 Enter 返回。 |
 | Guest 设备与 Rust 客户端 | `/dev/virgl`、`dlos_app_rt::virgl::{Device, abi}` | 使用现有文件 syscall 向 VirGL 提交、上传和回读；完整协议见 [VIRGL.md](VIRGL.md)。 |
-| DoglinkOS Shell | `virgl-demo` | 用户态绘制并验证 VirGL 三角形。 |
-| 开发工具 | `python3 -I scripts/validate-virtio-gpu.py --mode MODE` | 支持 `gpu`、`gpu-no-edid`、`gpu-gl`、`virtio-vga`、`std`、`no-display`；`--virgl-runs N` 指定 GL 模式下用户态测试的次数（1–10，默认 5）；可用 `--image`、`--ovmf`、`--ovmf-vars`、`--qemu` 指定环境。 |
+| DoglinkOS Shell | `virgl-demo`、`opengl-demo` | 分别验证原始 VirGL 命令流，以及通过 `gl*` 接口绘制和回读的三角形。 |
+| 用户态图形 API | `dlos_app_rt::opengl`、`dlos_gl.h` | [OpenGL 固定管线子集](OPENGL.md)，包括建/销毁离屏上下文、清屏、视口、立即模式三角形和 RGBA 回读。 |
+| 开发工具 | `python3 -I scripts/validate-virtio-gpu.py --mode MODE` | 支持 `gpu`、`gpu-no-edid`、`gpu-gl`、`gpu-venus`、`virtio-vga`、`std`、`no-display`；`--virgl-runs N` 指定原始 VirGL 演示的次数（1–10，默认 5）；可用 `--image`、`--ovmf`、`--ovmf-vars`、`--qemu` 指定环境。 |
 | 项目 skill | `doglinkos-build` | 固定已验证的 Rust nightly，记录镜像构建与 QEMU 使用方式。 |
 
 **未新增或更改 syscall 和 libc API。** 应用级 3D 通过独立的 `/dev/virgl` 文件协议，不改变旧 framebuffer ABI。 `sys_info(6/7/8/9)` 仍返回宽度、高度、可写地址和每行字节数，像素值仍为 `0x00RRGGBB`。有 GPU 时，返回的是该次启动选中的后备内存与模式，不保证与此前固件提供的地址或分辨率相同。
 
-内部 Rust 接口见 `kernel/src/virtio_gpu.rs`：`init()` 枚举并初始化设备，返回显示尺寸、输出数、有效 EDID 数和可选 VirGL 自测结果；`poll()` 处理刷新；`framebuffer()` 提供固定的 CPU 绘制面；`pointer_motion(x, y)` 收集有符号相对移动。`FrameBuffer` 从 `console` 暴露给驱动使用。它们都不是用户 ABI。
+内部 Rust 接口见 `kernel/src/virtio_gpu.rs`：`init()` 枚举并初始化设备，返回显示尺寸、输出数、有效 EDID 数和可选 VirGL、Venus 自测结果；`poll()` 处理刷新；`framebuffer()` 提供固定的 CPU 绘制面；`pointer_motion(x, y)` 收集有符号相对移动。`FrameBuffer` 从 `console` 暴露给驱动使用。它们都不是用户 ABI。
 
 ### Guest → Virtio GPU 协议
 
 - 基础 2D：`GET_DISPLAY_INFO` (`0x0100`)、`RESOURCE_CREATE_2D` (`0x0101`)、`SET_SCANOUT` (`0x0103`)、`RESOURCE_FLUSH` (`0x0104`)、`TRANSFER_TO_HOST_2D` (`0x0105`)、`RESOURCE_ATTACH_BACKING` (`0x0106`)。
 - 显示与光标：可选 `GET_EDID` (`0x010a`)，以及 `UPDATE_CURSOR` (`0x0300`) 和 `MOVE_CURSOR` (`0x0301`)；设备配置中的 `EVENT_DISPLAY` 触发输出重绑。
 - VirGL 内核自测与用户态命令：`GET_CAPSET_INFO` (`0x0108`)、`GET_CAPSET` (`0x0109`)、`CTX_CREATE/DESTROY/ATTACH_RESOURCE/DETACH_RESOURCE` (`0x0200`–`0x0203`)、`RESOURCE_CREATE_3D` (`0x0204`)、`TRANSFER_TO_HOST_3D` (`0x0205`)、`TRANSFER_FROM_HOST_3D` (`0x0206`)、`SUBMIT_3D` (`0x0207`)，以及清理用的 `RESOURCE_DETACH_BACKING` (`0x0107`) 和 `RESOURCE_UNREF` (`0x0102`)。
+- Venus 启动自测：在 Capset `4` 的上下文中使用 `RESOURCE_CREATE_BLOB` (`0x010c`)、`RESOURCE_MAP_BLOB` (`0x0208`) 和 `RESOURCE_UNMAP_BLOB` (`0x0209`) 管理一页宿主共享响应内存，通过 `SUBMIT_3D` 执行 Vulkan 实例版本查询、创建实例、枚举物理设备和销毁实例。
 
-VirGL 自测提交一次 16×16 红色清屏，回读成功后才开放 `/dev/virgl`。应用另外创建自己的上下文及资源。`virgl-demo` 会通过该设备上传顶点和着色器，绘制并校验三角形，再通过原 framebuffer 展示像素。见 [VirGL 协议清单](VIRGL.md)；这不是 Mesa/OpenGL 或 Linux DRM 接口。独立多屏、运行时改变 framebuffer 尺寸、Venus/Vulkan、gfxstream、blob/hostmem、UUID、PCI 热插拔、IOMMU 和 GPU 中断仍未实现。
+VirGL 自测回读通过后才开放 `/dev/virgl`。`virgl-demo` 直接提交 VirGL 命令，`opengl-demo` 使用新增的 `gl*` 接口；两者均在客机用户态绘制并校验 GPU 回读。Venus 目前只验证内核到宿主 Vulkan 的往返，没有用户态 Vulkan ICD、交换链或通用 blob 管理。独立多屏、运行时改变 framebuffer 尺寸、gfxstream、UUID、PCI 热插拔、IOMMU 和 GPU 中断仍未实现。
 
 ## 构建和 QEMU 验证
 
@@ -53,6 +56,6 @@ cargo +nightly-2026-07-23 run --locked -p builder -- --boot --serial-console \
   --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --virtio-gpu --serial stdio
 ```
 
-可把 `--virtio-gpu` 换成 `--virtio-gpu-gl` 或 `--virtio-vga`。省略设备选项时保留 QEMU 默认显示设备。
+可把 `--virtio-gpu` 换成 `--virtio-gpu-gl`、`--virtio-gpu-venus` 或 `--virtio-vga`。省略设备选项时保留 QEMU 默认显示设备。Venus 专用的宿主依赖和 `gpu-venus` 测试见 [VENUS.md](VENUS.md)。
 
 参考：[OASIS Virtio 规范](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)、[QEMU Virtio-GPU](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html)。

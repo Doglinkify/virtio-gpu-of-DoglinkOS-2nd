@@ -1,6 +1,6 @@
 # VirGL 3D on DoglinkOS-2nd
 
-This is a bounded native VirGL guest interface, not Linux DRM, a Mesa port, OpenGL/Vulkan API compatibility, or a full implementation of every Virtio-GPU extension. It targets QEMU `virtio-gpu-gl-pci` with SDL/OpenGL and virglrenderer. `sys_info(6–9)` and the syscall table are unchanged. Applications can present data read back from an off-screen texture by writing to the existing 2D framebuffer.
+This is a bounded native VirGL guest interface, not Linux DRM, a Mesa port, or a full implementation of every Virtio-GPU extension. A separate [OpenGL fixed-function subset](OPENGL.md) uses this device; see [VENUS.md](VENUS.md) for the independent experimental Vulkan path. VirGL targets QEMU `virtio-gpu-gl-pci` with SDL/OpenGL and virglrenderer. `sys_info(6–9)` and the syscall table are unchanged. Applications can present data read back from an off-screen texture by writing to the existing 2D framebuffer.
 
 ## Run it
 
@@ -23,7 +23,7 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a --server-args='-screen 0 1600x1000x24' \
   python3 -I scripts/validate-virtio-gpu.py --mode gpu-gl
 ```
 
-The test runs the userspace demo five times by default (`--virgl-runs N` overrides this). It checks the kernel self-test and the separate userspace render/readback, and checks QEMU's trace for command submission, readback and context destruction. The guest demo also checks malformed submissions, rejection of a resource owned by another open, partial texture upload/readback, and close-time cleanup. Pure 2D QEMU boot does not expose `/dev/virgl`.
+The test runs the userspace VirGL demo five times by default (`--virgl-runs N` overrides this). It checks the kernel self-test and the separate userspace render/readback, and checks QEMU's trace for command submission, readback and context destruction. The guest demo also checks malformed submissions, rejection of a resource owned by another open, partial texture upload/readback, and close-time cleanup. The same test runs `opengl-demo` twice. Pure 2D QEMU boot does not expose `/dev/virgl`.
 
 ## New public interfaces
 
